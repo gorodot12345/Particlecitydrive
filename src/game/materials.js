@@ -85,14 +85,20 @@ vAO = 1.0; vBuild = 0.0;
   vec3 ip = instanceMatrix[3].xyz;
   vec4 vp = modelViewMatrix * vec4(ip, 1.0);
   float hh = fract(sin(dot(ip.xz + ip.y, vec2(12.9898, 78.233))) * 43758.5453);
+  float viewDist = -vp.z;
+  // Only show assembly particles at distance; objects are smooth near camera
+  float distFade = smoothstep(25.0, 100.0, viewDist);
   float t = clamp((uAsmFar + vp.z - hh * uAsmRange * 0.5 - ip.y * 0.35) / (uAsmRange * 0.5), 0.0, 1.0);
   t = min(t, clamp(uIntro * 2.2 - hh - ip.y * 0.006, 0.0, 1.0));
-  float e = t * t * (3.0 - 2.0 * t);
+  // Assembly transition: objects snap together further from camera
+  float asmDist = clamp((uAsmFar - 10.0 + vp.z - hh * uAsmRange * 0.3) / (uAsmRange * 0.45), 0.0, 1.0);
+  float e = asmDist * asmDist * (3.0 - 2.0 * asmDist);
+  e = max(e, distFade);
   mvPosition.xyz *= mix(0.2, 1.0, e);
   mvPosition = instanceMatrix * mvPosition;
   mvPosition.xyz += (1.0 - e) * vec3(sin(hh * 40.0) * 12.0, 6.0 + hh * 24.0, cos(hh * 70.0) * 12.0);
   vAO = mix(0.38, 1.0, smoothstep(0.0, 14.0, mvPosition.y));
-  vBuild = e * (1.0 - e) * 4.0;
+  vBuild = e * (1.0 - e) * 4.0 * distFade;
 #endif
 mvPosition = modelViewMatrix * mvPosition;
 gl_Position = projectionMatrix * mvPosition;
@@ -139,7 +145,7 @@ export function partAssembly(mat, uniform) {
       );
     sh.fragmentShader = sh.fragmentShader
       .replace("#include <common>", "#include <common>\nvarying float vB;")
-      .replace("#include <opaque_fragment>", "outgoingLight += vec3(0.1, 0.8, 1.6) * vB;\n#include <opaque_fragment>");
+      .replace("#include <opaque_fragment>", "outgoingLight = outgoingLight + vec3(0.1, 0.8, 1.6) * vB;\n#include <opaque_fragment>");
   };
   mat.customProgramCacheKey = () => "pasm-" + mat.type;
   return mat;

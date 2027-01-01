@@ -1,5 +1,5 @@
 // HDR pipeline: scene (+depth) -> SSAO -> motion blur / DoF / god rays -> UnrealBloom
-// -> ACES filmic tone mapping, colour grading, CA, vignette, film grain.
+// -> ACES filmic tone mapping, colour grading, CA, vignette, film grain, FXAA.
 import * as THREE from "three";
 import { FullScreenQuad } from "three/examples/jsm/postprocessing/Pass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
@@ -124,6 +124,36 @@ void main(){
   gl_FragColor = vec4(col, 1.0);
 }`;
 
+// FXAA shader for smooth anti-aliasing on all quality levels
+const FXAA_FS = `
+uniform sampler2D tColor; uniform vec2 uTexel; varying vec2 vUv;
+void main(){
+  vec3 rgbNW = texture2D(tColor, vUv + vec2(-1.0, -1.0) * uTexel).rgb;
+  vec3 rgbNE = texture2D(tColor, vUv + vec2( 1.0, -1.0) * uTexel).rgb;
+  vec3 rgbSW = texture2D(tColor, vUv + vec2(-1.0,  1.0) * uTexel).rgb;
+  vec3 rgbSE = texture2D(tColor, vUv + vec2( 1.0,  1.0) * uTexel).rgb;
+  vec3 rgbM  = texture2D(tColor, vUv).rgb;
+  vec3 luma = vec3(0.299, 0.587, 0.114);
+  float lumaNW = dot(rgbNW, luma);
+  float lumaNE = dot(rgbNE, luma);
+  float lumaSW = dot(rgbSW, luma);
+  float lumaSE = dot(rgbSE, luma);
+  float lumaM  = dot(rgbM,  luma);
+  float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+  float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+  vec2 dir;
+  dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
+  dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));
+  float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * 0.25), 0.0078125);
+  float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+  dir = min(vec2(8.0), max(vec2(-8.0), dir * rcpDirMin)) * uTexel;
+  vec3 rgbA = 0.5 * (texture2D(tColor, vUv + dir * (1.0/3.0 - 0.5)).rgb + texture2D(tColor, vUv + dir * (2.0/3.0 - 0.5)).rgb);
+  vec3 rgbB = rgbA * 0.5 + 0.25 * (texture2D(tColor, vUv + dir * -0.5).rgb + texture2D(tColor, vUv + dir * 0.5).rgb);
+  float lumaB = dot(rgbB, luma);
+  vec3 finalColor = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
+  gl_FragColor = vec4(finalColor, 1.0);
+}`;
+
 export class PostFX {
   constructor(renderer) {
     this.renderer = renderer;
@@ -134,6 +164,7 @@ export class PostFX {
       uTexel: { value: new THREE.Vector2() }, uSun: { value: new THREE.Vector2() }, uSSAO: { value: 0 }, uDof: { value: 0 }, uMotion: { value: 0 }, uRays: { value: 0 }, uSunVis: { value: 0 },
     });
     this.final = mk(FINAL_FS, { tColor: { value: null }, uTime: { value: 0 }, uSpeed: { value: 0 }, uCA: { value: 0.012 }, uExposure: { value: 0.98 }, uRes: { value: new THREE.Vector2() } });
+    this.fxaa = mk(FXAA_FS, { tColor: { value: null }, uTexel: { value: new THREE.Vector2() } });
     this.quad = new FullScreenQuad();
     this.prev = new THREE.Matrix4();
     this.cur = new THREE.Matrix4();
@@ -149,14 +180,19 @@ export class PostFX {
     this.sceneRT?.dispose();
     this.aoRT?.dispose();
     this.compRT?.dispose();
+    this.fxaaRT?.dispose();
     const type = THREE.HalfFloatType;
-    this.sceneRT = new THREE.WebGLRenderTarget(w, h, { type, samples: q.msaa, depthTexture: new THREE.DepthTexture(w, h, THREE.UnsignedIntType) });
+    // Always use samples: 0 to ensure depth texture works correctly in shaders.
+    // MSAA is handled by FXAA post-processing instead.
+    this.sceneRT = new THREE.WebGLRenderTarget(w, h, { type, samples: 0, depthTexture: new THREE.DepthTexture(w, h, THREE.UnsignedIntType) });
     this.aoRT = new THREE.WebGLRenderTarget(w >> 1, h >> 1, { depthBuffer: false });
     this.compRT = new THREE.WebGLRenderTarget(w, h, { type, depthBuffer: false });
+    this.fxaaRT = new THREE.WebGLRenderTarget(w, h, { type, depthBuffer: false });
     this.bloom.setSize(w, h);
     this.ao.uniforms.uTexel.value.set(1 / w, 1 / h);
     this.comp.uniforms.uTexel.value.set(1 / w, 1 / h);
     this.final.uniforms.uRes.value.set(w, h);
+    this.fxaa.uniforms.uTexel.value.set(1 / w, 1 / h);
     this.first = true;
   }
 
@@ -200,13 +236,20 @@ export class PostFX {
     u.uSunVis.value = this.sun.z < 1 ? THREE.MathUtils.clamp(1.6 - Math.hypot(this.sun.x, this.sun.y), 0, 1) : 0;
     this.draw(this.comp, this.compRT);
 
-    this.bloom.render(r, null, this.compRT, dt, false);
+    // Bloom: reads from compRT, writes composited (scene + bloom) to fxaaRT
+    this.bloom.render(r, this.fxaaRT, this.compRT, dt, false);
 
+    // Final pass (ACES, grading, CA, vignette): reads from fxaaRT (bloomed), writes to compRT
     const f = this.final.uniforms;
-    f.tColor.value = this.compRT.texture;
+    f.tColor.value = this.fxaaRT.texture;
     f.uTime.value = time;
     f.uSpeed.value = speed01;
-    this.draw(this.final, null);
+    this.draw(this.final, this.compRT);
+
+    // FXAA pass: smooth edges, reads from compRT, writes to screen
+    const fx = this.fxaa.uniforms;
+    fx.tColor.value = this.compRT.texture;
+    this.draw(this.fxaa, null);
   }
 
   resetHistory() {
@@ -218,10 +261,12 @@ export class PostFX {
     this.sceneRT?.dispose();
     this.aoRT?.dispose();
     this.compRT?.dispose();
+    this.fxaaRT?.dispose();
     this.bloom.dispose();
     this.ao.dispose();
     this.comp.dispose();
     this.final.dispose();
+    this.fxaa.dispose();
     this.quad.dispose();
   }
 }

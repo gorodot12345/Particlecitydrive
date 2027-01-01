@@ -118,22 +118,21 @@ export class VehiclePhysics {
       const lenZ = 2.25 + t.halfLength;
       if (Math.abs(dx) < 1.95 && Math.abs(dz) < lenZ) {
         const rel = Math.abs(this.speed - t.speed * -t.dir);
+        // Player smashes through — other car disperses, player keeps speed
         if ((1.95 - Math.abs(dx)) < (lenZ - Math.abs(dz)) * 0.8) {
-          // side swipe
+          // side swipe — slight lateral nudge only
           this.x = t.x + Math.sign(dx || 1) * 1.96;
-          this.vx = Math.sign(dx || 1) * 3;
-          this.speed *= 0.99;
+          this.vx += Math.sign(dx || 1) * 0.5;
         } else {
+          // front/rear — player barely slows, traffic car gets destroyed
           this.z = t.z + Math.sign(dz || 1) * (lenZ + 0.02);
-          const other = t.speed * -t.dir;
-          if (dz > 0) {
-            this.speed = Math.min(this.speed, t.dir < 0 ? other * 0.8 : -2);
-            t.speed = t.dir < 0 ? t.speed + rel * 0.25 : t.speed * 0.3;
-          } else this.speed = Math.max(this.speed, other + 2);
+          this.speed *= 0.97; // minimal speed loss
         }
+        // Mark car as destroyed (disperses into particles)
+        t.destroyed = true;
         if (this.hitCooldown <= 0) {
-          this.hitCooldown = 0.6;
-          events.push({ type: "car", x: (this.x + t.x) / 2, z: (this.z + t.z) / 2, impact: rel });
+          this.hitCooldown = 0.3;
+          events.push({ type: "car", x: (this.x + t.x) / 2, z: (this.z + t.z) / 2, impact: rel, target: t });
         }
       }
     }
