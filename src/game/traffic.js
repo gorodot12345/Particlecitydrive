@@ -111,6 +111,38 @@ export class Traffic {
       c.v.root.rotation.y = (c.dir > 0 ? Math.PI : 0) + Math.max(-0.08, Math.min(0.08, dx * 0.04)) * (c.dir > 0 ? 1 : -1);
       for (const w of c.v.wheels) w.spin.rotation.x -= (c.speed / 0.36) * dt;
       for (const s of c.streaks) s.visible = c.speed > 10;
+      
+      // Handle destroyed cars: disperse into particles
+      if (c.destroyed) {
+        c.destroyTimer = (c.destroyTimer || 0) + dt;
+        // Shrink and scatter the car over 0.5s
+        const fadeT = Math.min(1, c.destroyTimer / 0.5);
+        const scale = 1 - fadeT;
+        c.v.root.scale.set(scale, scale, scale);
+        // Scatter children outward
+        for (const child of c.v.chassis.children) {
+          if (child.position.y === 0) {
+            child.position.y += dt * 3;
+            child.rotation.x += dt * 4;
+            child.rotation.z += (Math.random() - 0.5) * dt * 3;
+          }
+        }
+        if (fadeT >= 1) {
+          // Reset and respawn
+          c.v.root.visible = false;
+          c.v.root.scale.set(1, 1, 1);
+          for (const child of c.v.chassis.children) {
+            child.position.set(0, 0, 0);
+            child.rotation.set(0, 0, 0);
+          }
+          c.destroyed = false;
+          c.destroyTimer = 0;
+          const oncoming = c.dir > 0;
+          this.spawn(c, (oncoming ? player.z + 55 : player.z - (330 + Math.random() * 190)), oncoming);
+        }
+        continue;
+      }
+      
       // only nearby vehicles draw separate wheels
       const vis = behind < 30 && behind > -520;
       c.v.root.visible = vis;

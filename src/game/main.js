@@ -1,6 +1,6 @@
 // Game bootstrap and main loop: wires every system together.
 import * as THREE from "three";
-import { QUALITY, REBASE, signalState } from "./config.js";
+import { QUALITY, REBASE, signalState, QUALITY_LEVELS as LEVELS, QUALITY_LABELS as LABELS, CONTROL } from "./config.js";
 import { createMaterials, shared } from "./materials.js";
 import { createPlayerCar, buildVehicleGeometry } from "./car.js";
 import { CityManager } from "./cityGenerator.js";
@@ -13,9 +13,6 @@ import { VehiclePhysics } from "./physics.js";
 import { Traffic } from "./traffic.js";
 import { GameAudio } from "./audio.js";
 import { UI } from "./ui.js";
-
-const LEVELS = ["low", "medium", "high", "ultra"];
-const LABELS = { low: "Low", medium: "Medium", high: "High", ultra: "Ultra" };
 const store = {
   get: (k) => {
     try {
@@ -45,13 +42,26 @@ class Game {
           this.post.resetHistory();
         }
       },
-      quality: () => {
-        this.userQuality = true;
-        this.setQuality(LEVELS[(LEVELS.indexOf(this.level) + 1) % 4]);
-      },
+      settings: () => this.ui.toggleSettings(),
       mute: () => (this.ui.refs.mute.textContent = this.audio.toggle() ? "🔇" : "🔊"),
       pause: () => this.togglePause(),
       restart: () => this.restart(),
+      setQuality: (level) => {
+        this.userQuality = true;
+        this.setQuality(level);
+      },
+      setControl: (mode) => {
+        this.controlMode = mode;
+        try { store.set("pcd-control", mode); } catch {}
+        this.ui.applyControlMode(mode);
+      },
+      setTiltSensitivity: (v) => {
+        this.tiltSensitivity = v;
+        try { store.set("pcd-tilt-sens", v); } catch {}
+      },
+      getQuality: () => this.level,
+      getControl: () => this.controlMode,
+      getTiltSensitivity: () => this.tiltSensitivity,
     });
     this.audio = new GameAudio();
   }
@@ -94,6 +104,8 @@ class Game {
     const saved = store.get("pcd-quality");
     this.level = QUALITY[saved] ? saved : mobile ? "low" : "high";
     this.userQuality = !!QUALITY[saved];
+    this.controlMode = store.get("pcd-control") || CONTROL.buttons;
+    this.tiltSensitivity = Number(store.get("pcd-tilt-sens")) || 1.0;
     this.slow = 0;
     this.best = Number(store.get("pcd-best")) || 0;
     this.dynScale = 1;
@@ -177,7 +189,6 @@ class Game {
     this.lighting.setQuality(this.q);
     this.particles.setQuality(this.q);
     this.road.uniforms.uReflectOn.value = this.q.reflect ? 1 : 0;
-    this.ui.refs.quality.textContent = LABELS[level];
     this.resize();
     if (!initial) this.ui.toast("КАЧЕСТВО: " + LABELS[level].toUpperCase());
   }
@@ -229,19 +240,43 @@ class Game {
 
   gameplay(dt) {
     const p = this.phys;
-    const input = this.intro > 0.55 ? this.ui.input : {};
+    const rawInput = this.intro > 0.55 ? this.ui.input : {};
+    // Apply tilt steering if enabled
+    const input = { ...rawInput };
+    if (this.controlMode === CONTROL.tilt && this.ui.tiltSteer !== 0) {
+      const tilt = this.ui.tiltSteer * this.tiltSensitivity;
+      // Tilt maps to steering: left/right
+      if (tilt < -0.1) { input.left = true; input.right = false; }
+      else if (tilt > 0.1) { input.right = true; input.left = false; }
+      else { input.left = false; input.right = false; }
+    }
     p.update(dt, input);
     const signals = this.city.signals(this.time);
     this.traffic.update(dt, p, signals, this.time);
 
     for (const e of p.collide(this.traffic.cars)) {
-      this.particles.burst(new THREE.Vector3(e.x, 0.7, e.z), Math.min(90, 20 + e.impact * 4));
-      this.cam.shake = Math.min(1, 0.25 + e.impact * 0.04);
-      this.audio.crash(e.impact);
-      this.combo = 1;
-      const penalty = e.type === "car" ? 500 : 150;
-      this.score = Math.max(0, this.score - penalty);
-      this.ui.toast(`${e.type === "car" ? "СТОЛКНОВЕНИЕ" : "УДАР ОБ ОТБОЙНИК"}  −${penalty}`, "bad");
+      if (e.type === "car") {
+        // Car collision: disperse target into particles, big burst
+        this.particles.burst(new THREE.Vector3(e.x, 0.7, e.z), Math.min(150, 40 + e.impact * 6));
+        // Extra sparks from the dispersed car
+        for (let i = 0; i < 3; i++) {
+          this.particles.burst(new THREE.Vector3(e.x + (Math.random() - 0.5) * 2, 0.5 + Math.random(), e.z + (Math.random() - 0.5) * 3), 30);
+        }
+        this.cam.shake = Math.min(0.6, 0.15 + e.impact * 0.02);
+        this.audio.crash(e.impact * 0.5);
+        // No combo reset for car hits — reward aggressive driving
+        const pts = 200 + Math.floor(e.impact * 10);
+        this.score += pts;
+        this.ui.toast(`РАЗБИТА! +${pts}`, "good");
+      } else {
+        // Barrier collision
+        this.particles.burst(new THREE.Vector3(e.x, 0.7, e.z), Math.min(60, 20 + e.impact * 3));
+        this.cam.shake = Math.min(1, 0.25 + e.impact * 0.04);
+        this.audio.crash(e.impact);
+        this.combo = 1;
+        this.score = Math.max(0, this.score - 150);
+        this.ui.toast("УДАР ОБ ОТБОЙНИК  −150", "bad");
+      }
     }
 
     // scoring: distance, overtakes, near misses, red lights

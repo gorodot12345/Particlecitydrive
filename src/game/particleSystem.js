@@ -50,9 +50,15 @@ export function createAssemblyPoints(cap) {
     void main(){
       float h = fract(sin(dot(position.xz + position.y, vec2(12.9898,78.233)))*43758.5453);
       vec4 t0 = modelViewMatrix * vec4(position,1.0);
+      float viewDist = -t0.z;
+      // Particles only visible far away, smoothly fade out near camera/objects
+      float distFade = smoothstep(30.0, 120.0, viewDist);
       float t = clamp((uAsmFar + 50.0 + t0.z - h*uAsmRange*0.5 - position.y*0.35)/(uAsmRange*0.65), 0.0, 1.0);
       t = min(t, clamp(uIntro*2.2 - h - position.y*0.006, 0.0, 1.0));
-      float e = t*t*(3.0-2.0*t);
+      // Make assembly transition happen further from camera so objects look smooth up close
+      float assemblyT = clamp((uAsmFar - 20.0 + t0.z - h*uAsmRange*0.3)/(uAsmRange*0.5), 0.0, 1.0);
+      float e = assemblyT*assemblyT*(3.0-2.0*assemblyT);
+      e = max(e, distFade);
       vec3 p = position + (1.0-e)*vec3(sin(h*90.0+uTime)*18.0, -position.y*0.8 + h*6.0, cos(h*50.0+uTime*0.7)*18.0);
       float moving = e*(1.0-e)*4.0;
       float twinkle = 0.5 + 0.5*sin(uTime*2.0 - position.y*0.22 + h*6.0);
@@ -60,7 +66,8 @@ export function createAssemblyPoints(cap) {
       gl_Position = projectionMatrix * mv;
       gl_PointSize = clamp((0.3 + moving*0.4) * 420.0 / -mv.z, 1.0, 9.0) * uPR;
       vC = aColor * (0.45 + moving*0.9);
-      vA = (0.16 + 0.3*pow(twinkle,6.0) + moving*0.8) * step(0.001, t) * exp(-pow(-mv.z*0.0022,2.0));
+      // Only show particles at distance, hide near objects
+      vA = (0.16 + 0.3*pow(twinkle,6.0) + moving*0.8) * step(0.001, t) * distFade * exp(-pow(-mv.z*0.0022,2.0));
     }`,
     { uAsmFar: shared.uAsmFar, uAsmRange: shared.uAsmRange, uIntro: shared.uIntro },
   );
